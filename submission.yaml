@@ -1,0 +1,9 @@
+name: ple-deterministic-gate
+model_api: google-cloud/glm-5.2
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  MAX_OUTPUT_TOKENS: "16000"
+  COMPACT_AT_TOKENS: "90000"
