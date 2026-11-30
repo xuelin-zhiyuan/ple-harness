@@ -140,3 +140,48 @@ three dev tasks we ran still end with an empty `submission.zip` even under the
 finish gate. The gate rejects them correctly and names the missing files; the
 model does not convert that into files. That is a model-side limit, not a
 harness one, and it is where the next iteration starts.
+
+## Running the grader on a non-amd64 host
+
+The kit pins the environment to `linux/amd64` and implements the agent phase's
+`no-network` policy with an nftables sidecar. On an NVIDIA GB10 (aarch64, kernel
+`7.0.0-1025-nvidia`) the sidecar cannot start: creating a `NETLINK_NETFILTER`
+socket inside a container network namespace returns `Errno 93, Protocol not
+supported`.
+
+Six switches that should matter all fail identically — `--privileged`,
+`--userns=host`, `--cap-add ALL`, `--network host`, `apparmor=unconfined`,
+`seccomp=unconfined`. From the host, `nsenter` into the same container's network
+namespace succeeds, so the namespace is fine and the limit is on the container
+process itself. There is no flag for that.
+
+`run-gb10.sh` is what makes a local run possible there. It sets two variables
+and four patches make them effective:
+
+| Patch | What it changes |
+|---|---|
+| `patch_harbor_no_egress.py` | Harbor skips the nft sidecar when `HARBOR_NO_EGRESS_CONTROL` is set |
+| `patch_harbor_allow_no_network.py` | Harbor accepts `no-network` tasks without the sidecar |
+| `patch_kit_platform.py` | `PLATFORM` reads `KIT_PLATFORM`, default unchanged |
+| `patch_eval_env.py` | those two variables reach Harbor (it runs with an env allowlist) |
+
+```bash
+./run-gb10.sh ~/ple/harness13 --tasks wind-diaphragm-shear --trials 1
+```
+
+**The trade-off is real: there is no network isolation in this mode.** The
+scores are for tracking trends locally. A submission must be graded on the
+official environment, where the sidecar runs and the isolation holds.
+
+Two smaller things that bit us on the same host:
+
+- Overlay2 stores one architecture per tag, so `python:3.12-slim` had to be
+  re-pulled for arm64 after an amd64 run — `docker pull --platform` reports
+  "up to date" and keeps the old architecture until the tag is removed.
+- The builder image is `FROM debian:bookworm`, not `python:3.12-slim`, so the
+  keyring injection that fixes the task images does not apply to it. Its apt
+  works on arm64 out of the box; it only failed when the local registry mirror
+  served an amd64 copy of the tag.
+
+Measured on the GB10, same task and harness: `ok`, 94 s, `complete: true`,
+`parse_ok: true`, score 0.0 (the 35 gates still fail — that part is the model).
