@@ -101,4 +101,42 @@ Both patches are applied to a copy of `serve.py`, not to the kit:
 ```bash
 python3 patch_think.py <entry-dir>
 python3 patch_content_gate.py <entry-dir>
+python3 patch_gate_timing.py <entry-dir>   # optional: move the gate earlier
+python3 patch_finish_gate.py <entry-dir>   # check when the model stops
+python3 verify_harness.py <entry-dir>      # make sure the chain applied
 ```
+
+Apply them in that order. `patch_finish_gate.py` calls
+`self.thin_deliverables()`, which `patch_content_gate.py` defines — running
+them out of order, or against a `serve.py` that already carries an older
+version of the content patch, produces an `AttributeError` at runtime rather
+than at build time. `verify_harness.py` catches that before a run starts.
+
+## Measured results
+
+Model: `gemma4:26b` (25B, Q4_K_M) on an NVIDIA GB10. Grader: Harbor on an
+amd64 workstation. Task: `wind-diaphragm-shear`.
+
+![architecture](figures/fig1_architecture.png)
+
+The gate moved from a step count to the moment the model stops calling tools.
+
+![output vs score](figures/fig2_output_vs_score.png)
+
+Nine times the output, the DXF from 35 bytes to 54,595 bytes, and the score
+unchanged at 0.0. All 35 hard gates still fail; `installed_cost.deck` is
+`Infinity`.
+
+![gate placement](figures/fig3_gate_placement.png)
+
+The same content check at three placements, across three tasks. Checking at
+step 5 rather than step 25 produces *less* work than not checking early at
+all — the model reads the gate as "finish now".
+
+### What the gate does not fix
+
+Only `wind-diaphragm-shear` crosses into a gradable deliverable. The other
+three dev tasks we ran still end with an empty `submission.zip` even under the
+finish gate. The gate rejects them correctly and names the missing files; the
+model does not convert that into files. That is a model-side limit, not a
+harness one, and it is where the next iteration starts.
