@@ -25,23 +25,30 @@ import re
 import sys
 
 
-HELPER = '''  async def deliverable_has_content(self) -> bool:
-    """Tells whether `output/` holds real content, not placeholders.
+HELPER = '''  async def thin_deliverables(self) -> list[str]:
+    """Returns the names of `output/` files that are placeholders or empty.
 
     A submission whose files are all empty templates scores zero: the grader
-    cannot parse them. This checks that at least one file has substance, and
-    that the text files are not pure placeholder text.
+    cannot parse them. Each file is judged on its own - a thin DXF (no
+    geometry), a stub PDF (no page), a template markdown, or a file under the
+    size floor all count as thin.
     """
-    script = _CONTENT_GATE_SCRIPT
     try:
-      out = await self.bash(script)
+      out = await self.bash(_CONTENT_GATE_SCRIPT)
     except Exception:
-      return True
-    if "PLE_PLACEHOLDER" in (out or ""):
-      return False
-    if "PLE_EMPTY" in (out or ""):
-      return False
-    return True
+      return []
+    thin: list[str] = []
+    for line in (out or "").splitlines():
+      line = line.strip()
+      if line.startswith("PLE_THIN "):
+        thin.append(line[len("PLE_THIN "):].strip())
+      elif line.startswith("PLE_MISSING "):
+        thin.append("MISSING " + line[len("PLE_MISSING "):].strip())
+    return thin
+
+  async def deliverable_has_content(self) -> bool:
+    """Tells whether `output/` holds real content, not placeholders."""
+    return not await self.thin_deliverables()
 
 '''
 
@@ -69,24 +76,125 @@ for dp, _, fns in os.walk(out):
 if not files:
     print('PLE_EMPTY')
     sys.exit(0)
-solid = [p for p, s in files if s >= MIN]
-textish = [p for p, s in files
-           if p.lower().endswith(('.md', '.txt', '.csv', '.json', '.yaml',
-                                 '.yml')) and s >= MIN]
-if textish:
-    emptyish = []
-    for p in textish:
+
+def dxf_is_thin(path):
+    # a DXF with only HEADER/TEXT scaffolding has no geometry the grader can
+    # check (G12_DXF wants real entities)
+    try:
+        body = open(path, 'rb').read().decode('ascii', 'replace')
+    except OSError:
+        return False
+    ents = 0
+    lines = body.splitlines()
+    i = 0
+    while i < len(lines) - 1:
+        if lines[i].strip() == '0' and lines[i + 1].strip() in (
+                'LINE', 'LWPOLYLINE', 'POLYLINE', 'ARC', 'CIRCLE', 'TEXT',
+                'MTEXT', 'INSERT', 'SOLID', 'HATCH', 'POINT'):
+            ents += 1
+        i += 1
+    return ents < 3
+
+def pdf_is_thin(path):
+    # a PDF with no page objects is a stub
+    try:
+        body = open(path, 'rb').read()
+    except OSError:
+        return False
+    return b'/Type /Page' not in body and b'/Type/Page' not in body
+
+def text_is_thin(path):
+    try:
+        body = open(path, encoding='utf-8', errors='replace').read()
+    except OSError:
+        return False
+    lines = [l for l in body.splitlines()
+             if l.strip() and not l.strip().startswith('|')]
+    return bool(PLACEHOLDER.search(body)) or not lines
+
+thin = []
+solid = []
+hard_thin = []
+for p, s in files:
+    low = p.lower()
+    if s < MIN:
+        thin.append(p)
+        hard_thin.append(p)
+        continue
+    if low.endswith('.dxf') and dxf_is_thin(p):
+        thin.append(p)
+        hard_thin.append(p)
+    elif low.endswith('.pdf') and pdf_is_thin(p):
+        thin.append(p)
+        hard_thin.append(p)
+    elif (low.endswith(('.md', '.txt', '.csv', '.json', '.yaml', '.yml'))
+          and text_is_thin(p)):
+        thin.append(p)
+    else:
+        solid.append(p)
+
+# STRICT (default on): every DXF/PDF must carry real content, because the
+# grader checks geometry (G12_DXF) and page content (G13_PDF) file by file.
+# A thin one there costs the whole task even when the spreadsheets are good.
+STRICT = os.environ.get('PLE_STRICT', '1') not in ('0', 'false', 'no')
+
+# Missing deliverables: the grader checks file by file, so a zip without
+# CT_SCHEDULE_CUP.dxf loses that whole family even if design_basis.md is good.
+# The required names come from the task statement (task.md), which sits next
+# to output/ in the same container.
+REQUIRED = []
+if os.environ.get('PLE_CHECK_REQUIRED', '1') not in ('0', 'false', 'no'):
+    import glob as _glob
+    import re as _re
+    cands = []
+    # the agent's cwd is the task directory: task.md sits next to output/
+    for pat in ('task.md', '../task.md', './task.md',
+                '/filesystem/*/task.md', '/filesystem/*/*/task.md'):
+        cands.extend(_glob.glob(pat))
+    cands = sorted(set(cands))
+    for c in cands:
         try:
-            body = open(p, encoding='utf-8', errors='replace').read()
+            body = open(c, encoding='utf-8', errors='replace').read()
         except OSError:
             continue
-        lines = [l for l in body.splitlines()
-                 if l.strip() and not l.strip().startswith('|')]
-        if PLACEHOLDER.search(body) or not lines:
-            emptyish.append(p)
-    if len(emptyish) == len(textish) and not solid:
+        for m in _re.finditer(r'`([A-Za-z0-9_][A-Za-z0-9_.-]*'
+                              r'[.][A-Za-z0-9]{1,6})`', body):
+            nm = m.group(1)
+            if '/' in nm or nm.lower() in ('task.md', 'instruction.md',
+                                           'submission.zip'):
+                continue
+            REQUIRED.append(nm)
+        if REQUIRED:
+            break
+    REQUIRED = sorted(set(REQUIRED))
+    have = {os.path.basename(p).lower() for p, _ in files}
+    missing = []
+    for nm in REQUIRED:
+        lown = nm.lower()
+        if lown in have:
+            continue
+        if '_P' in nm:
+            stem, ext = nm.rsplit('_P', 1)
+            if any(h.startswith(stem.lower()) and h.endswith(ext.lower())
+                   for h in have):
+                continue
+            missing.append(stem + '*' + ext + ' (one per unit)')
+        else:
+            missing.append(nm)
+    for nm in missing:
+        print('PLE_MISSING ' + nm)
+    if missing:
         print('PLE_PLACEHOLDER')
         sys.exit(0)
+
+for p in thin:
+    print('PLE_THIN ' + p)
+if STRICT and hard_thin:
+    print('PLE_PLACEHOLDER')
+    sys.exit(0)
+if thin and not solid:
+    print('PLE_PLACEHOLDER')
+    sys.exit(0)
 if solid:
     print('PLE_DELIVERED')
 else:
@@ -116,25 +224,44 @@ def patch(src: str) -> str:
       return'''
     new = '''    if "PLE_DELIVERED" in (listing or ""):
       # files exist, but placeholders score zero: the grader cannot parse them
-      if await self.deliverable_has_content():
+      thin = await self.thin_deliverables()
+      if not thin:
         self._delivered = True
         return
       if getattr(self, "_placeholder_warned", False):
         return
       self._placeholder_warned = True
+      names = ", ".join(thin[:10])
+      missing = [t for t in thin if t.startswith("MISSING ")]
+      thin_only = [t for t in thin if not t.startswith("MISSING ")]
+      parts = []
+      if missing:
+        parts.append(
+            "MISSING required deliverables: " + ", ".join(
+                m[len("MISSING "):] for m in missing)
+            + ". The task statement lists these by name; the grader reads"
+            " each one, so a deliverable set without them scores ZERO."
+        )
+      if thin_only:
+        parts.append(
+            "PLACEHOLDER or EMPTY files: " + ", ".join(thin_only)
+            + ". An empty DXF has no geometry, a stub PDF has no page, a"
+            " template markdown has no content - the grader cannot read"
+            " those either."
+        )
       self.messages.append({
           "role": "user",
           "content": (
-              "REJECTED: the files in `output/` are PLACEHOLDERS (empty"
-              " templates, \\"initial draft\\", \\"placeholder\\", TODO). A"
-              " submission like that scores ZERO - the grader cannot parse"
-              " it. Fill in the required files with real content computed"
+              "REJECTED: your deliverable set is incomplete. "
+              + " ".join(parts)
+              + " Fill in every required file with real content computed"
               " from the project documents: actual numbers, actual rows,"
               " actual geometry. Do not create another file with a new name"
-              " - FILL IN the existing ones."
+              " - FILL IN the existing ones, and copy any template the task"
+              " provides before filling it."
           ),
       })
-      await self.session.log(f"placeholder-nudge step={step}")
+      await self.session.log(f"placeholder-nudge step={step} files={len(thin)}")
       return'''
     if old not in src:
         raise SystemExit("FAIL: delivery verdict block not found")
