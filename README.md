@@ -45,3 +45,60 @@ See [`docs/local-models.md`](../../docs/local-models.md) for SGLang,
 use a different model, set the name after `openai-compatible/` to match
 `/v1/models` and adjust `MAX_OUTPUT_TOKENS` and `COMPACT_AT_TOKENS` for its
 context window.
+
+## Harness patches
+
+Two patches here change how the harness talks to a self-hosted model. Both were
+found by measurement, not by reading the docs; the numbers below are from
+runs against `gemma4:26b` (Q4_K_M) on an NVIDIA GB10 (sm_121) and an RTX 3090 Ti.
+
+### `patch_think.py` — turn the model's reasoning trace off
+
+`serve.py` sends `reasoning_effort` (default `max` for Claude/GLM/GPT-6/
+DeepSeek-V4, `high` otherwise). **Ollama ignores that field** — it does not
+error, it silently drops it and keeps generating the trace. A silent no-op
+means the harness's "endpoint refused the effort, drop it" fallback never
+fires, so the model keeps paying for a trace nobody reads.
+
+Ollama does honour its own `think` flag, which has to be passed through the
+raw request body. The patch adds `THINK=off`, which sends
+`extra_body={"think": False}`.
+
+Measured on `gemma4:26b` (same weights, two hosts):
+
+| | tokens | wall clock | usable text |
+|---|---|---|---|
+| trace on | 900 | 104.2 s | 164 chars |
+| `think: false` | 563 | 9.0 s | 3,113 chars |
+
+11.6x faster, and the whole answer instead of a preamble. Without this, a
+single tool call can take 16-110 s and a run stalls.
+
+### `patch_content_gate.py` — do not count placeholders as delivery
+
+`check_delivery()` asks whether `output/` holds *any* file. A model that
+writes `# Design Basis / Initial draft` and a `%PDF-1.4 placeholder` clears
+that check, and the run ends. The grader then cannot parse any of it:
+
+```
+{"exec_status": "ok", "valid": 0.0, "combined_score": 0.0}
+```
+
+The patch makes delivery mean "at least one file has substance" (512 bytes by
+default, `PLE_MIN_BYTES`) and rejects text files that are only placeholders
+("initial draft", "TODO", "TBD", empty tables). A rejected run is told what
+is wrong and keeps working instead of stopping.
+
+Measured effect on the same task, same model, same server:
+
+| | output tokens | wall clock | `parse_ok` |
+|---|---|---|---|
+| file-existence gate | 5,180 | 84 s | `false` |
+| content gate | 20,552 | 272 s | `true` |
+
+Both patches are applied to a copy of `serve.py`, not to the kit:
+
+```bash
+python3 patch_think.py <entry-dir>
+python3 patch_content_gate.py <entry-dir>
+```
