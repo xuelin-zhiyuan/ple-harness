@@ -77,47 +77,104 @@ if not files:
     print('PLE_EMPTY')
     sys.exit(0)
 
-def dxf_is_thin(path):
-    # a DXF with only HEADER/TEXT scaffolding has no geometry the grader can
-    # check (G12_DXF wants real entities)
-    try:
-        body = open(path, 'rb').read().decode('ascii', 'replace')
-    except OSError:
-        return False
+def zip_layout_is_wrong():
+    # the grader reads the zip's top level: a deliverable nested under
+    # filesystem/<task>/output/ is not found
+    zips = [p for p, _ in files if p.lower().endswith('.zip')]
+    for z in zips:
+        try:
+            import zipfile
+            with zipfile.ZipFile(z) as zf:
+                names = [n for n in zf.namelist() if not n.endswith('/')]
+        except Exception:
+            continue
+        if names and all('/' in n for n in names):
+            return True
+    return False
+
+if zip_layout_is_wrong():
+    print('PLE_THIN submission.zip (files are nested one directory too deep)')
+    print('PLE_PLACEHOLDER')
+    sys.exit(0)
+
+def dxf_is_thin_bytes(data):
+    body = data.decode('ascii', 'replace')
     ents = 0
     lines = body.splitlines()
-    i = 0
-    while i < len(lines) - 1:
+    for i in range(len(lines) - 1):
         if lines[i].strip() == '0' and lines[i + 1].strip() in (
                 'LINE', 'LWPOLYLINE', 'POLYLINE', 'ARC', 'CIRCLE', 'TEXT',
                 'MTEXT', 'INSERT', 'SOLID', 'HATCH', 'POINT'):
             ents += 1
-        i += 1
     return ents < 3
+
+def pdf_is_thin_bytes(data):
+    return b'/Type /Page' not in data and b'/Type/Page' not in data
+
+def text_is_thin_bytes(data):
+    body = data.decode('utf-8', 'replace')
+    lines = [l for l in body.splitlines()
+             if l.strip() and not l.strip().startswith('|')]
+    return bool(PLACEHOLDER.search(body)) or not lines
+
+def dxf_is_thin(path):
+    # a DXF with only HEADER/TEXT scaffolding has no geometry the grader can
+    # check (G12_DXF wants real entities)
+    try:
+        return dxf_is_thin_bytes(open(path, 'rb').read())
+    except OSError:
+        return False
 
 def pdf_is_thin(path):
     # a PDF with no page objects is a stub
     try:
-        body = open(path, 'rb').read()
+        return pdf_is_thin_bytes(open(path, 'rb').read())
     except OSError:
         return False
-    return b'/Type /Page' not in body and b'/Type/Page' not in body
 
 def text_is_thin(path):
     try:
-        body = open(path, encoding='utf-8', errors='replace').read()
+        return text_is_thin_bytes(open(path, 'rb').read())
     except OSError:
         return False
-    lines = [l for l in body.splitlines()
-             if l.strip() and not l.strip().startswith('|')]
-    return bool(PLACEHOLDER.search(body)) or not lines
 
 thin = []
 solid = []
 hard_thin = []
 for p, s in files:
     low = p.lower()
-    if s < MIN:
+    if low.endswith('.zip'):
+        # the zip itself is the deliverable; judge what is inside it
+        try:
+            import zipfile
+            with zipfile.ZipFile(p) as zf:
+                for n in zf.namelist():
+                    if n.endswith('/'):
+                        continue
+                    info = zf.getinfo(n)
+                    nm = os.path.basename(n)
+                    nlow = nm.lower()
+                    if (info.file_size < MIN
+                            and not nlow.endswith(('.dxf', '.pdf'))):
+                        # DXF and PDF are compact: judge them by content
+                        thin.append(nm)
+                        hard_thin.append(nm)
+                    elif nlow.endswith('.dxf') and dxf_is_thin_bytes(zf.read(n)):
+                        thin.append(nm)
+                        hard_thin.append(nm)
+                    elif nlow.endswith('.pdf') and pdf_is_thin_bytes(zf.read(n)):
+                        thin.append(nm)
+                        hard_thin.append(nm)
+                    elif (nlow.endswith(('.md', '.txt', '.csv', '.json',
+                                         '.yaml', '.yml'))
+                          and text_is_thin_bytes(zf.read(n))):
+                        thin.append(nm)
+                    else:
+                        solid.append(nm)
+        except Exception:
+            thin.append(p)
+        continue
+    if s < MIN and not low.endswith(('.dxf', '.pdf')):
         thin.append(p)
         hard_thin.append(p)
         continue
@@ -168,6 +225,15 @@ if os.environ.get('PLE_CHECK_REQUIRED', '1') not in ('0', 'false', 'no'):
             break
     REQUIRED = sorted(set(REQUIRED))
     have = {os.path.basename(p).lower() for p, _ in files}
+    # if a submission.zip is present, its contents are what the grader sees
+    for z in [p for p, _ in files if p.lower().endswith('.zip')]:
+        try:
+            import zipfile
+            with zipfile.ZipFile(z) as zf:
+                have |= {os.path.basename(n).lower()
+                         for n in zf.namelist() if not n.endswith('/')}
+        except Exception:
+            pass
     missing = []
     for nm in REQUIRED:
         lown = nm.lower()
